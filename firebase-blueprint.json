@@ -1,0 +1,234 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Private user preferences and profile details for the live translation studio.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address (PII, owner-only).",
+          "maxLength": 254
+        },
+        "defaultTargetLanguage": {
+          "type": "string",
+          "description": "Preferred default target BCP-47 language code.",
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$"
+        },
+        "defaultVoice": {
+          "type": "string",
+          "description": "Preferred voice identifier or mirror.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "defaultTargetLanguage",
+        "defaultVoice",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Metadata and summary for a saved live translation conversation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document identifier for the conversation.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title.",
+          "maxLength": 160
+        },
+        "sourceLanguageCode": {
+          "type": "string",
+          "description": "Source language code or auto.",
+          "maxLength": 20,
+          "pattern": "^(auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?)$"
+        },
+        "targetLanguageCode": {
+          "type": "string",
+          "description": "Target BCP-47 language code.",
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$"
+        },
+        "voiceName": {
+          "type": "string",
+          "description": "Voice preset name or mirror.",
+          "maxLength": 64
+        },
+        "turnCount": {
+          "type": "integer",
+          "description": "Number of translated turns in the conversation."
+        },
+        "durationSeconds": {
+          "type": "integer",
+          "description": "Total active session duration in seconds."
+        },
+        "previewOriginal": {
+          "type": "string",
+          "description": "Short preview of the first or latest source transcript.",
+          "maxLength": 240
+        },
+        "previewTranslated": {
+          "type": "string",
+          "description": "Short preview of the first or latest translated transcript.",
+          "maxLength": 240
+        },
+        "glossary": {
+          "type": "string",
+          "description": "Optional brief translation glossary terms.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation started."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "sourceLanguageCode",
+        "targetLanguageCode",
+        "voiceName",
+        "turnCount",
+        "durationSeconds",
+        "previewOriginal",
+        "previewTranslated",
+        "glossary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Turn": {
+      "title": "Turn",
+      "description": "Single spoken utterance and its live translation within a conversation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document identifier for the turn.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceText": {
+          "type": "string",
+          "description": "Transcribed source utterance.",
+          "maxLength": 4000
+        },
+        "translatedText": {
+          "type": "string",
+          "description": "Translated output transcript.",
+          "maxLength": 4000
+        },
+        "sourceLanguageCode": {
+          "type": "string",
+          "description": "Source language code or auto.",
+          "maxLength": 20,
+          "pattern": "^(auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?)$"
+        },
+        "targetLanguageCode": {
+          "type": "string",
+          "description": "Target BCP-47 language code.",
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$"
+        },
+        "order": {
+          "type": "integer",
+          "description": "Sequential order index within the conversation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the turn was saved."
+        }
+      },
+      "required": [
+        "id",
+        "conversationId",
+        "ownerId",
+        "sourceText",
+        "translatedText",
+        "sourceLanguageCode",
+        "targetLanguageCode",
+        "order",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/User"
+      },
+      "description": "Private user profiles and default translation preferences."
+    },
+    "/conversations/{conversationId}": {
+      "schema": {
+        "$ref": "#/entities/Conversation"
+      },
+      "description": "Saved live speech translation conversations owned by authenticated users."
+    },
+    "/conversations/{conversationId}/turns/{turnId}": {
+      "schema": {
+        "$ref": "#/entities/Turn"
+      },
+      "description": "Ordered spoken and translated turns belonging to a conversation."
+    }
+  }
+}

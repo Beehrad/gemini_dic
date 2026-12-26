@@ -1,0 +1,288 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared security primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidLangCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 20 && code.matches('^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$');
+    }
+
+    function isValidSourceLangCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 20 && code.matches('^(auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?)$');
+    }
+
+    // Validation blueprint: User
+    function isValidUser(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'defaultTargetLanguage',
+          'defaultVoice',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'defaultTargetLanguage',
+          'defaultVoice',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && isValidLangCode(data.defaultTargetLanguage)
+        && data.defaultVoice is string
+        && data.defaultVoice.size() >= 1
+        && data.defaultVoice.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: Conversation
+    function isValidConversation(data, conversationId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'sourceLanguageCode',
+          'targetLanguageCode',
+          'voiceName',
+          'turnCount',
+          'durationSeconds',
+          'previewOriginal',
+          'previewTranslated',
+          'glossary',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'sourceLanguageCode',
+          'targetLanguageCode',
+          'voiceName',
+          'turnCount',
+          'durationSeconds',
+          'previewOriginal',
+          'previewTranslated',
+          'glossary',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == conversationId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && isValidSourceLangCode(data.sourceLanguageCode)
+        && isValidLangCode(data.targetLanguageCode)
+        && data.voiceName is string
+        && data.voiceName.size() >= 1
+        && data.voiceName.size() <= 64
+        && data.turnCount is int
+        && data.turnCount >= 0
+        && data.turnCount <= 5000
+        && data.durationSeconds is int
+        && data.durationSeconds >= 0
+        && data.durationSeconds <= 86400
+        && data.previewOriginal is string
+        && data.previewOriginal.size() <= 240
+        && data.previewTranslated is string
+        && data.previewTranslated.size() <= 240
+        && data.glossary is string
+        && data.glossary.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: Turn
+    function isValidTurn(data, conversationId, turnId) {
+      return data.keys().hasAll([
+          'id',
+          'conversationId',
+          'ownerId',
+          'sourceText',
+          'translatedText',
+          'sourceLanguageCode',
+          'targetLanguageCode',
+          'order',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'conversationId',
+          'ownerId',
+          'sourceText',
+          'translatedText',
+          'sourceLanguageCode',
+          'targetLanguageCode',
+          'order',
+          'createdAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == turnId
+        && data.conversationId is string
+        && isValidId(data.conversationId)
+        && data.conversationId == conversationId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.sourceText is string
+        && data.sourceText.size() <= 4000
+        && data.translatedText is string
+        && data.translatedText.size() <= 4000
+        && isValidSourceLangCode(data.sourceLanguageCode)
+        && isValidLangCode(data.targetLanguageCode)
+        && data.order is int
+        && data.order >= 0
+        && data.order <= 100000
+        && data.createdAt is timestamp;
+    }
+
+    function ownsParentConversation(conversationId) {
+      return get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+    }
+
+    function ownsParentConversationAfter(conversationId) {
+      return getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+    }
+
+    // Private user profiles (PII isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['defaultTargetLanguage', 'defaultVoice', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+        );
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // Saved live translation conversations
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId)
+        && isVerified()
+        && existing().ownerId == request.auth.uid;
+      allow list: if isVerified()
+        && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(conversationId)
+        && isVerified()
+        && isValidConversation(incoming(), conversationId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(conversationId)
+        && isVerified()
+        && isValidConversation(incoming(), conversationId)
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Rename conversation
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          // Action: Update translation settings / glossary
+          || incoming().diff(existing()).affectedKeys().hasOnly(['sourceLanguageCode', 'targetLanguageCode', 'voiceName', 'glossary', 'updatedAt'])
+          // Action: Update session duration
+          || incoming().diff(existing()).affectedKeys().hasOnly(['durationSeconds', 'updatedAt'])
+          // Action: Sync turn summary / duration
+          || incoming().diff(existing()).affectedKeys().hasOnly(['turnCount', 'durationSeconds', 'previewOriginal', 'previewTranslated', 'sourceLanguageCode', 'targetLanguageCode', 'voiceName', 'updatedAt'])
+          // Action: Sync summary + auto title
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'turnCount', 'durationSeconds', 'previewOriginal', 'previewTranslated', 'updatedAt'])
+        );
+      allow delete: if isValidId(conversationId)
+        && isVerified()
+        && existing().ownerId == request.auth.uid;
+
+      // Conversation turns subcollection (Master Gate checks parent conversation)
+      match /turns/{turnId} {
+        allow get: if isValidId(conversationId)
+          && isValidId(turnId)
+          && isVerified()
+          && existing().ownerId == request.auth.uid
+          && ownsParentConversation(conversationId);
+        allow list: if isVerified()
+          && resource.data.ownerId == request.auth.uid
+          && ownsParentConversation(conversationId);
+        allow create: if isValidId(conversationId)
+          && isValidId(turnId)
+          && isVerified()
+          && isValidTurn(incoming(), conversationId, turnId)
+          && incoming().createdAt == request.time
+          && ownsParentConversationAfter(conversationId);
+        allow update: if isValidId(conversationId)
+          && isValidId(turnId)
+          && isVerified()
+          && isValidTurn(incoming(), conversationId, turnId)
+          && existing().ownerId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().conversationId == existing().conversationId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && ownsParentConversation(conversationId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sourceText', 'translatedText', 'sourceLanguageCode', 'targetLanguageCode']);
+        allow delete: if isValidId(conversationId)
+          && isValidId(turnId)
+          && isVerified()
+          && existing().ownerId == request.auth.uid
+          && ownsParentConversation(conversationId);
+      }
+    }
+  }
+}
