@@ -11,22 +11,23 @@ export const AUTO_LANGUAGE: LanguageOption = {
 };
 
 export const LANGUAGES: LanguageOption[] = [
+  { code: 'fa', name: 'Persian', nativeName: 'فارسی' },
+  { code: 'de', name: 'German', nativeName: 'Deutsch' },
   { code: 'en', name: 'English', nativeName: 'English' },
+  { code: 'ar', name: 'Arabic', nativeName: 'العربية' },
+  { code: 'tr', name: 'Turkish', nativeName: 'Türkçe' },
   { code: 'es', name: 'Spanish', nativeName: 'Español' },
   { code: 'fr', name: 'French', nativeName: 'Français' },
-  { code: 'de', name: 'German', nativeName: 'Deutsch' },
   { code: 'it', name: 'Italian', nativeName: 'Italiano' },
   { code: 'pt', name: 'Portuguese', nativeName: 'Português' },
   { code: 'ja', name: 'Japanese', nativeName: '日本語' },
   { code: 'ko', name: 'Korean', nativeName: '한국어' },
   { code: 'zh-CN', name: 'Chinese (Simplified)', nativeName: '简体中文' },
   { code: 'zh-TW', name: 'Chinese (Traditional)', nativeName: '繁體中文' },
-  { code: 'ar', name: 'Arabic', nativeName: 'العربية' },
   { code: 'hi', name: 'Hindi', nativeName: 'हिन्दी' },
   { code: 'ru', name: 'Russian', nativeName: 'Русский' },
   { code: 'nl', name: 'Dutch', nativeName: 'Nederlands' },
   { code: 'pl', name: 'Polish', nativeName: 'Polski' },
-  { code: 'tr', name: 'Turkish', nativeName: 'Türkçe' },
   { code: 'sv', name: 'Swedish', nativeName: 'Svenska' },
   { code: 'no', name: 'Norwegian', nativeName: 'Norsk' },
   { code: 'da', name: 'Danish', nativeName: 'Dansk' },
@@ -50,17 +51,18 @@ export const LANGUAGES: LanguageOption[] = [
   { code: 'te', name: 'Telugu', nativeName: 'తెలుగు' },
   { code: 'mr', name: 'Marathi', nativeName: 'मराठी' },
   { code: 'ur', name: 'Urdu', nativeName: 'اردو' },
-  { code: 'fa', name: 'Persian', nativeName: 'فارسی' },
   { code: 'sw', name: 'Swahili', nativeName: 'Kiswahili' },
   { code: 'ca', name: 'Catalan', nativeName: 'Català' },
   { code: 'yue', name: 'Cantonese', nativeName: '廣東話' },
 ];
 
 export const QUICK_PAIRS: Array<{ source: string; target: string; label: string }> = [
-  { source: 'en', target: 'es', label: 'English → Spanish' },
-  { source: 'en', target: 'ja', label: 'English → Japanese' },
-  { source: 'fr', target: 'en', label: 'French → English' },
+  { source: 'de', target: 'fa', label: 'German → Persian' },
+  { source: 'fa', target: 'de', label: 'Persian → German' },
+  { source: 'en', target: 'fa', label: 'English → Persian' },
   { source: 'de', target: 'en', label: 'German → English' },
+  { source: 'de', target: 'ar', label: 'German → Arabic' },
+  { source: 'de', target: 'tr', label: 'German → Turkish' },
 ];
 
 export interface VoicePreset {

@@ -6,7 +6,6 @@ import {
   Check,
   Copy,
   Download,
-  Menu,
   Mic,
   MicOff,
   Save,
@@ -36,12 +35,13 @@ import type { VoicePreset } from './lib/languages';
 import type { ConversationRecord, TurnRecord } from './types';
 import { useLiveTranslate } from './hooks/useLiveTranslate';
 import type { CompletedTurnPayload } from './hooks/useLiveTranslate';
+import { useVoiceDictation } from './hooks/useVoiceDictation';
 import { HistorySidebar } from './components/HistorySidebar';
 import { TranslatorToolbar } from './components/TranslatorToolbar';
 import type { TranslatorMode } from './components/TranslatorToolbar';
+import { DualPanelTranslator } from './components/DualPanelTranslator';
 import { TranscriptStream } from './components/TranscriptStream';
 import { WaveformBar } from './components/WaveformBar';
-import { WriteComposer } from './components/WriteComposer';
 
 function createDraftConversation(
   ownerId: string,
@@ -77,6 +77,8 @@ function buildAutoTitle(text: string, targetLanguageCode: string): string {
   return clipped.length > 64 ? `${clipped.slice(0, 61)}...` : clipped;
 }
 
+const MAX_UNDO_HISTORY = 60;
+
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -98,9 +100,20 @@ export default function App() {
   const [glossary, setGlossary] = useState('');
   const [voices, setVoices] = useState<VoicePreset[]>(FALLBACK_VOICES);
 
-  const [mode, setMode] = useState<TranslatorMode>('voice');
+  const [mode, setMode] = useState<TranslatorMode>('write');
+
+  // Dual-panel state for Writing translate & Voice input modes
+  const [panelSourceText, setPanelSourceText] = useState('');
+  const [panelTranslatedText, setPanelTranslatedText] = useState('');
+  const [panelDetectedLang, setPanelDetectedLang] = useState('auto');
   const [isTranslatingText, setIsTranslatingText] = useState(false);
-  const [pendingWriteText, setPendingWriteText] = useState('');
+  const [savedPanelSignature, setSavedPanelSignature] = useState('');
+  const [isSavingPanel, setIsSavingPanel] = useState(false);
+  const [undoState, setUndoState] = useState<{ items: string[]; index: number }>({
+    items: [''],
+    index: 0,
+  });
+
   const [activeAudioKey, setActiveAudioKey] = useState<string | null>(null);
   const [loadingAudioKey, setLoadingAudioKey] = useState<string | null>(null);
 
@@ -114,6 +127,11 @@ export default function App() {
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const activeAudioKeyRef = useRef<string | null>(null);
+
+  const translateTimerRef = useRef<number | null>(null);
+  const translateGenRef = useRef(0);
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const lastHistoryPushRef = useRef(0);
 
   // Refs for callbacks inside useLiveTranslate to prevent stale closures.
   const userRef = useRef<User | null>(null);
@@ -158,6 +176,38 @@ export default function App() {
         setNotice((prev) => (prev?.message === message ? null : prev));
       }, 3000);
     }
+  }, []);
+
+  const stopActiveAudio = useCallback(() => {
+    if (audioElRef.current) {
+      audioElRef.current.onended = null;
+      audioElRef.current.onerror = null;
+      audioElRef.current.pause();
+      audioElRef.current = null;
+    }
+    activeAudioKeyRef.current = null;
+    setActiveAudioKey(null);
+    setLoadingAudioKey(null);
+  }, []);
+
+  useEffect(() => {
+    const cache = audioCacheRef.current;
+    return () => {
+      if (translateTimerRef.current !== null) {
+        window.clearTimeout(translateTimerRef.current);
+      }
+      if (translateAbortRef.current) {
+        translateAbortRef.current.abort();
+      }
+      if (audioElRef.current) {
+        audioElRef.current.pause();
+        audioElRef.current = null;
+      }
+      for (const url of cache.values()) {
+        URL.revokeObjectURL(url);
+      }
+      cache.clear();
+    };
   }, []);
 
   // Boot connectivity check and voice preset list fetch.
@@ -329,45 +379,70 @@ export default function App() {
     onSessionStopped: handleSessionStopped,
   });
 
+  const dictation = useVoiceDictation();
+
   useEffect(() => {
     elapsedRef.current = activeConversation.durationSeconds + live.elapsedSeconds;
   }, [activeConversation.durationSeconds, live.elapsedSeconds]);
 
-  const handleStartLive = useCallback(() => {
-    setMode('voice');
-    void live.start({
-      targetLanguageCode,
-      echoTargetLanguage,
-      voiceName,
-      glossary,
-    });
-  }, [echoTargetLanguage, glossary, live, targetLanguageCode, voiceName]);
-
-  const handleChangeMode = useCallback(
-    (nextMode: TranslatorMode) => {
-      if (nextMode === 'write' && live.isLive) {
-        live.stop();
-      }
-      setMode(nextMode);
-      live.clearError();
-    },
-    [live]
+  const makePanelSignature = useCallback(
+    (src: string, tgt: string, srcLang: string, tgtLang: string) =>
+      `${srcLang}->${tgtLang}::${src.trim()}::${tgt.trim()}`,
+    []
   );
 
-  const handleTranslateText = useCallback(
-    async (text: string): Promise<boolean> => {
+  const runPanelTranslation = useCallback(
+    async (
+      rawText: string,
+      opts?: {
+        sourceLangOverride?: string;
+        targetLangOverride?: string;
+        glossaryOverride?: string;
+        autoSave?: boolean;
+        clearPrevious?: boolean;
+      }
+    ): Promise<boolean> => {
+      const text = rawText.trim();
+      const srcLang = opts?.sourceLangOverride ?? sourceLangRef.current;
+      const tgtLang = opts?.targetLangOverride ?? targetLangRef.current;
+      const gloss = opts?.glossaryOverride ?? glossaryRef.current;
+
+      if (translateTimerRef.current !== null) {
+        window.clearTimeout(translateTimerRef.current);
+        translateTimerRef.current = null;
+      }
+      if (translateAbortRef.current) {
+        translateAbortRef.current.abort();
+      }
+
+      if (!text) {
+        translateGenRef.current += 1;
+        setPanelTranslatedText('');
+        setPanelDetectedLang('auto');
+        setIsTranslatingText(false);
+        return false;
+      }
+
+      if (opts?.clearPrevious) {
+        setPanelTranslatedText('');
+        setSavedPanelSignature('');
+      }
+
+      const myGen = ++translateGenRef.current;
+      const controller = new AbortController();
+      translateAbortRef.current = controller;
       setIsTranslatingText(true);
-      setPendingWriteText(text);
-      setNotice(null);
+
       try {
         const res = await fetch('/api/translate-text', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             text,
-            sourceLanguageCode: sourceLangRef.current,
-            targetLanguageCode: targetLangRef.current,
-            glossary: glossaryRef.current,
+            sourceLanguageCode: srcLang,
+            targetLanguageCode: tgtLang,
+            glossary: gloss,
           }),
         });
         const data = (await res.json().catch(() => null)) as {
@@ -375,59 +450,250 @@ export default function App() {
           translatedText?: string;
           error?: string;
         } | null;
+
+        if (myGen !== translateGenRef.current) return false;
+
         if (!res.ok || !data?.translatedText) {
           showNotice('error', data?.error || 'Could not translate text. Please try again.');
           return false;
         }
-        await handleTurnComplete({
-          sourceText: text,
-          translatedText: data.translatedText,
-          sourceLanguageCode: data.detectedLanguageCode || sourceLangRef.current,
-        });
+
+        const detected = data.detectedLanguageCode || srcLang;
+        setPanelDetectedLang(detected);
+        setPanelTranslatedText(data.translatedText);
+
+        if (opts?.autoSave) {
+          const sig = makePanelSignature(text, data.translatedText, detected, tgtLang);
+          await handleTurnComplete({
+            sourceText: text,
+            translatedText: data.translatedText,
+            sourceLanguageCode: detected,
+          });
+          if (myGen === translateGenRef.current) {
+            setSavedPanelSignature(sig);
+          }
+        }
         return true;
-      } catch {
-        showNotice('error', 'Network error while translating text. Please try again.');
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return false;
+        if (myGen === translateGenRef.current) {
+          showNotice('error', 'Network error while translating text. Please try again.');
+        }
         return false;
       } finally {
-        setIsTranslatingText(false);
-        setPendingWriteText('');
+        if (myGen === translateGenRef.current) {
+          setIsTranslatingText(false);
+        }
       }
     },
-    [handleTurnComplete, showNotice]
+    [handleTurnComplete, makePanelSignature, showNotice]
   );
 
-  const stopActiveAudio = useCallback(() => {
-    if (audioElRef.current) {
-      audioElRef.current.onended = null;
-      audioElRef.current.onerror = null;
-      audioElRef.current.pause();
-      audioElRef.current = null;
-    }
-    activeAudioKeyRef.current = null;
-    setActiveAudioKey(null);
-    setLoadingAudioKey(null);
+  const pushUndoSnapshot = useCallback((nextText: string, force = false) => {
+    const now = Date.now();
+    setUndoState((prev) => {
+      const current = prev.items[prev.index] ?? '';
+      if (current === nextText) return prev;
+      const shouldCoalesce =
+        !force &&
+        now - lastHistoryPushRef.current < 900 &&
+        Math.abs(nextText.length - current.length) <= 4 &&
+        prev.index > 0;
+      lastHistoryPushRef.current = now;
+      if (shouldCoalesce) {
+        const items = prev.items.slice(0, prev.index + 1);
+        items[prev.index] = nextText;
+        return { items, index: prev.index };
+      }
+      const nextItems = prev.items.slice(0, prev.index + 1);
+      nextItems.push(nextText);
+      if (nextItems.length > MAX_UNDO_HISTORY) {
+        nextItems.shift();
+      }
+      return { items: nextItems, index: nextItems.length - 1 };
+    });
   }, []);
 
-  useEffect(() => {
-    const cache = audioCacheRef.current;
-    return () => {
-      if (audioElRef.current) {
-        audioElRef.current.pause();
-        audioElRef.current = null;
+  const schedulePanelTranslate = useCallback(
+    (nextText: string, delayMs = 550) => {
+      if (translateTimerRef.current !== null) {
+        window.clearTimeout(translateTimerRef.current);
+        translateTimerRef.current = null;
       }
-      for (const url of cache.values()) {
-        URL.revokeObjectURL(url);
+      if (!nextText.trim()) {
+        if (translateAbortRef.current) translateAbortRef.current.abort();
+        translateGenRef.current += 1;
+        setPanelTranslatedText('');
+        setPanelDetectedLang('auto');
+        setIsTranslatingText(false);
+        return;
       }
-      cache.clear();
-    };
-  }, []);
+      translateTimerRef.current = window.setTimeout(() => {
+        translateTimerRef.current = null;
+        void runPanelTranslation(nextText);
+      }, delayMs);
+    },
+    [runPanelTranslation]
+  );
+
+  const handleChangePanelSource = useCallback(
+    (nextText: string) => {
+      setPanelSourceText(nextText);
+      pushUndoSnapshot(nextText, false);
+      schedulePanelTranslate(nextText);
+    },
+    [pushUndoSnapshot, schedulePanelTranslate]
+  );
+
+  const handleClearPanel = useCallback(() => {
+    stopActiveAudio();
+    if (dictation.isRecording) {
+      dictation.cancelRecording();
+    }
+    if (translateTimerRef.current !== null) {
+      window.clearTimeout(translateTimerRef.current);
+      translateTimerRef.current = null;
+    }
+    if (translateAbortRef.current) {
+      translateAbortRef.current.abort();
+    }
+    translateGenRef.current += 1;
+    setPanelSourceText('');
+    setPanelTranslatedText('');
+    setPanelDetectedLang('auto');
+    setIsTranslatingText(false);
+    pushUndoSnapshot('', true);
+  }, [dictation, pushUndoSnapshot, stopActiveAudio]);
+
+  const handleUndoPanel = useCallback(() => {
+    if (undoState.index <= 0) return;
+    const nextIndex = undoState.index - 1;
+    const nextValue = undoState.items[nextIndex] ?? '';
+    setUndoState((prev) => ({ ...prev, index: nextIndex }));
+    setPanelSourceText(nextValue);
+    schedulePanelTranslate(nextValue);
+  }, [schedulePanelTranslate, undoState]);
+
+  const handleRedoPanel = useCallback(() => {
+    if (undoState.index >= undoState.items.length - 1) return;
+    const nextIndex = undoState.index + 1;
+    const nextValue = undoState.items[nextIndex] ?? '';
+    setUndoState((prev) => ({ ...prev, index: nextIndex }));
+    setPanelSourceText(nextValue);
+    schedulePanelTranslate(nextValue);
+  }, [schedulePanelTranslate, undoState]);
+
+  const handleSaveCurrentPanel = useCallback(async () => {
+    const src = panelSourceText.trim();
+    const tgt = panelTranslatedText.trim();
+    if (!src || !tgt) return;
+    const effectiveSrcLang =
+      sourceLanguageCode === 'auto' && panelDetectedLang && panelDetectedLang !== 'auto'
+        ? panelDetectedLang
+        : sourceLanguageCode;
+    const sig = makePanelSignature(src, tgt, effectiveSrcLang, targetLanguageCode);
+    if (sig === savedPanelSignature) return;
+    setIsSavingPanel(true);
+    try {
+      await handleTurnComplete({
+        sourceText: src,
+        translatedText: tgt,
+        sourceLanguageCode: effectiveSrcLang,
+      });
+      setSavedPanelSignature(sig);
+      showNotice('info', userRef.current ? 'Saved to history.' : 'Added to local session.');
+    } finally {
+      setIsSavingPanel(false);
+    }
+  }, [
+    handleTurnComplete,
+    makePanelSignature,
+    panelDetectedLang,
+    panelSourceText,
+    panelTranslatedText,
+    savedPanelSignature,
+    showNotice,
+    sourceLanguageCode,
+    targetLanguageCode,
+  ]);
+
+  const handleToggleVoiceRecord = useCallback(async () => {
+    stopActiveAudio();
+    if (live.isLive) {
+      live.stop();
+    }
+    dictation.clearError();
+    if (dictation.isRecording) {
+      const transcript = await dictation.stopAndTranscribe();
+      if (transcript) {
+        setPanelSourceText(transcript);
+        pushUndoSnapshot(transcript, true);
+        await runPanelTranslation(transcript, { autoSave: true });
+      }
+      return;
+    }
+
+    // Preserve previous text in undo history before streaming the new utterance.
+    if (panelSourceText.trim()) {
+      pushUndoSnapshot(panelSourceText, true);
+    }
+    setPanelSourceText('');
+    setPanelTranslatedText('');
+    setSavedPanelSignature('');
+
+    await dictation.startRecording({
+      languageCode: sourceLangRef.current,
+      onTranscriptUpdate: (fullText, isFinalSegment) => {
+        setPanelSourceText(fullText);
+        // Translate in parallel while the user is still talking!
+        schedulePanelTranslate(fullText, isFinalSegment ? 220 : 450);
+      },
+    });
+  }, [
+    dictation,
+    live,
+    panelSourceText,
+    pushUndoSnapshot,
+    runPanelTranslation,
+    schedulePanelTranslate,
+    stopActiveAudio,
+  ]);
+
+  const handleStartLive = useCallback(() => {
+    stopActiveAudio();
+    if (dictation.isRecording) {
+      dictation.cancelRecording();
+    }
+    setMode('live');
+    void live.start({
+      targetLanguageCode,
+      echoTargetLanguage,
+      voiceName,
+      glossary,
+    });
+  }, [dictation, echoTargetLanguage, glossary, live, stopActiveAudio, targetLanguageCode, voiceName]);
+
+  const handleChangeMode = useCallback(
+    (nextMode: TranslatorMode) => {
+      stopActiveAudio();
+      if (nextMode !== 'live' && live.isLive) {
+        live.stop();
+      }
+      if (nextMode !== 'voice-input' && dictation.isRecording) {
+        dictation.cancelRecording();
+      }
+      setMode(nextMode);
+      live.clearError();
+      dictation.clearError();
+    },
+    [dictation, live, stopActiveAudio]
+  );
 
   const handleSpeakText = useCallback(
     async (key: string, text: string, languageCode: string) => {
       const cleanText = text.trim();
       if (!cleanText) return;
 
-      // Toggle off if the same line is already playing.
       if (activeAudioKeyRef.current === key) {
         stopActiveAudio();
         return;
@@ -521,6 +787,8 @@ export default function App() {
     stopActiveAudio();
     live.stop();
     live.clearError();
+    dictation.cancelRecording();
+    dictation.clearError();
     const draft = createDraftConversation(
       user?.uid || 'guest',
       sourceLanguageCode,
@@ -531,8 +799,13 @@ export default function App() {
     setActiveConversation(draft);
     setIsPersisted(false);
     setTurns([]);
+    setPanelSourceText('');
+    setPanelTranslatedText('');
+    setPanelDetectedLang('auto');
+    setSavedPanelSignature('');
+    setUndoState({ items: [''], index: 0 });
     setIsEditingTitle(false);
-  }, [glossary, live, sourceLanguageCode, stopActiveAudio, targetLanguageCode, user, voiceName]);
+  }, [dictation, glossary, live, sourceLanguageCode, stopActiveAudio, targetLanguageCode, user, voiceName]);
 
   const handleSelectConversation = useCallback(
     async (conv: ConversationRecord) => {
@@ -540,6 +813,7 @@ export default function App() {
       stopActiveAudio();
       live.stop();
       live.clearError();
+      dictation.cancelRecording();
       setActiveConversation(conv);
       setIsPersisted(true);
       setSourceLanguageCode(conv.sourceLanguageCode);
@@ -551,6 +825,21 @@ export default function App() {
       try {
         const loaded = await listConversationTurns(conv.id, user.uid);
         setTurns(loaded);
+        if (loaded.length > 0 && mode !== 'live') {
+          const last = loaded[loaded.length - 1];
+          setPanelSourceText(last.sourceText);
+          setPanelTranslatedText(last.translatedText);
+          setPanelDetectedLang(last.sourceLanguageCode);
+          setSavedPanelSignature(
+            makePanelSignature(
+              last.sourceText,
+              last.translatedText,
+              last.sourceLanguageCode,
+              last.targetLanguageCode
+            )
+          );
+          setUndoState({ items: [last.sourceText], index: 0 });
+        }
       } catch {
         showNotice('error', 'Could not load turns for this conversation.');
         setTurns([]);
@@ -558,7 +847,7 @@ export default function App() {
         setIsLoadingTurns(false);
       }
     },
-    [live, showNotice, stopActiveAudio, user]
+    [dictation, live, makePanelSignature, mode, showNotice, stopActiveAudio, user]
   );
 
   const handleDeleteConversation = useCallback(
@@ -579,7 +868,7 @@ export default function App() {
         showNotice('error', 'Could not delete conversation.');
       }
     },
-    [activeConversation.id, handleNewConversation, live, showNotice, user]
+    [activeConversation.id, handleNewConversation, live, showNotice, stopActiveAudio, user]
   );
 
   const persistSettingsIfNeeded = useCallback(
@@ -606,6 +895,8 @@ export default function App() {
   );
 
   const handleChangeSourceLanguage = (code: string) => {
+    stopActiveAudio();
+    sourceLangRef.current = code;
     setSourceLanguageCode(code);
     setActiveConversation((prev) => ({ ...prev, sourceLanguageCode: code }));
     persistSettingsIfNeeded({
@@ -614,9 +905,17 @@ export default function App() {
       voiceName,
       glossary,
     });
+    if (mode !== 'live' && panelSourceText.trim()) {
+      void runPanelTranslation(panelSourceText, {
+        sourceLangOverride: code,
+        clearPrevious: true,
+      });
+    }
   };
 
   const handleChangeTargetLanguage = (code: string) => {
+    stopActiveAudio();
+    targetLangRef.current = code;
     setTargetLanguageCode(code);
     setActiveConversation((prev) => ({ ...prev, targetLanguageCode: code }));
     persistSettingsIfNeeded({
@@ -632,13 +931,21 @@ export default function App() {
         voiceName,
         glossary,
       });
+    } else if (mode !== 'live' && panelSourceText.trim()) {
+      void runPanelTranslation(panelSourceText, {
+        targetLangOverride: code,
+        clearPrevious: true,
+      });
     }
   };
 
   const handleSwapLanguages = () => {
     if (sourceLanguageCode === 'auto') return;
+    stopActiveAudio();
     const nextSource = targetLanguageCode;
     const nextTarget = sourceLanguageCode;
+    sourceLangRef.current = nextSource;
+    targetLangRef.current = nextTarget;
     setSourceLanguageCode(nextSource);
     setTargetLanguageCode(nextTarget);
     setActiveConversation((prev) => ({
@@ -659,6 +966,20 @@ export default function App() {
         voiceName,
         glossary,
       });
+    } else if (mode !== 'live' && (panelTranslatedText.trim() || panelSourceText.trim())) {
+      const nextSrcText = panelTranslatedText.trim() ? panelTranslatedText : panelSourceText;
+      const nextTgtText = panelTranslatedText.trim() ? panelSourceText : '';
+      setPanelSourceText(nextSrcText);
+      setPanelTranslatedText(nextTgtText);
+      setPanelDetectedLang(nextSource);
+      pushUndoSnapshot(nextSrcText, true);
+      if (!nextTgtText && nextSrcText.trim()) {
+        void runPanelTranslation(nextSrcText, {
+          sourceLangOverride: nextSource,
+          targetLangOverride: nextTarget,
+          clearPrevious: true,
+        });
+      }
     }
   };
 
@@ -700,6 +1021,9 @@ export default function App() {
   };
 
   const handleSelectQuickPair = (source: string, target: string) => {
+    stopActiveAudio();
+    sourceLangRef.current = source;
+    targetLangRef.current = target;
     setSourceLanguageCode(source);
     setTargetLanguageCode(target);
     setActiveConversation((prev) => ({
@@ -713,6 +1037,20 @@ export default function App() {
       voiceName,
       glossary,
     });
+    if (live.isLive) {
+      live.reconnectWithConfig({
+        targetLanguageCode: target,
+        echoTargetLanguage,
+        voiceName,
+        glossary,
+      });
+    } else if (mode !== 'live' && panelSourceText.trim()) {
+      void runPanelTranslation(panelSourceText, {
+        sourceLangOverride: source,
+        targetLangOverride: target,
+        clearPrevious: true,
+      });
+    }
   };
 
   const handleCommitTitle = async () => {
@@ -805,10 +1143,11 @@ export default function App() {
     const blob = new Blob([`${header}\n\n${body}\n`], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    const safeName = activeConversation.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || 'parla-conversation';
+    const safeName =
+      activeConversation.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'parla-conversation';
     link.href = url;
     link.download = `${safeName}.txt`;
     document.body.appendChild(link);
@@ -834,6 +1173,7 @@ export default function App() {
 
   const handleSignOut = async () => {
     live.stop();
+    dictation.cancelRecording();
     try {
       await signOut(auth);
       handleNewConversation();
@@ -858,9 +1198,24 @@ export default function App() {
   })();
 
   const displayedDuration = activeConversation.durationSeconds + live.elapsedSeconds;
+  const effectivePanelSourceLang =
+    sourceLanguageCode === 'auto' && panelDetectedLang && panelDetectedLang !== 'auto'
+      ? panelDetectedLang
+      : sourceLanguageCode;
+  const isSavedCurrentPanel =
+    Boolean(panelSourceText.trim() && panelTranslatedText.trim()) &&
+    makePanelSignature(
+      panelSourceText,
+      panelTranslatedText,
+      effectivePanelSourceLang,
+      targetLanguageCode
+    ) === savedPanelSignature;
+
+  const activeError = live.errorMessage || dictation.errorMessage || (notice?.kind === 'error' ? notice.message : null);
+  const bannerMessage = activeError || notice?.message || null;
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-[#F8F8F7] text-[#141413]">
+    <div className="flex h-dvh w-full overflow-hidden bg-[#F8F8F7] text-[#141413]">
       <HistorySidebar
         user={user}
         authReady={authReady}
@@ -877,68 +1232,56 @@ export default function App() {
         isSigningIn={isSigningIn}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        {/* Top bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[#E4E4DF] bg-white px-4 sm:px-6">
+      <main className="flex h-dvh min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Desktop-only slim session header (hidden on mobile to preserve full non-scrolling viewport for translator panels) */}
+        <header className="hidden h-12 shrink-0 items-center justify-between gap-4 border-b border-[#E4E4DF] bg-white px-5 sm:flex">
           <div className="flex min-w-0 items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setIsMobileSidebarOpen(true)}
-              aria-label="Open conversation history"
-              className="flex h-9 w-9 shrink-0 items-center justify-center text-[#666661] hover:bg-[#F2F2EF] hover:text-[#141413] lg:hidden"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
+            {isEditingTitle ? (
+              <input
+                type="text"
+                autoFocus
+                maxLength={160}
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => void handleCommitTitle()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleCommitTitle();
+                  if (e.key === 'Escape') setIsEditingTitle(false);
+                }}
+                dir="auto"
+                aria-label="Conversation title"
+                className="h-8 w-64 max-w-full rounded-lg border border-[#141413] bg-white px-2 text-sm font-medium text-[#141413] focus:outline-none"
+              />
+            ) : (
+              <button
+                type="button"
+                dir="auto"
+                onClick={() => {
+                  setTitleDraft(activeConversation.title);
+                  setIsEditingTitle(true);
+                }}
+                className="block max-w-md truncate text-left font-display text-sm font-semibold tracking-tight text-[#141413] hover:text-[#C2410C]"
+                title="Click to rename conversation"
+              >
+                {activeConversation.title}
+              </button>
+            )}
 
-            <div className="min-w-0">
-              {isEditingTitle ? (
-                <input
-                  type="text"
-                  autoFocus
-                  maxLength={160}
-                  value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
-                  onBlur={() => void handleCommitTitle()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleCommitTitle();
-                    if (e.key === 'Escape') setIsEditingTitle(false);
-                  }}
-                  dir="auto"
-                  aria-label="Conversation title"
-                  className="h-8 w-56 max-w-full border border-[#141413] bg-white px-2 text-sm font-medium text-[#141413] focus:outline-none sm:w-72"
-                />
-              ) : (
-                <button
-                  type="button"
-                  dir="auto"
-                  onClick={() => {
-                    setTitleDraft(activeConversation.title);
-                    setIsEditingTitle(true);
-                  }}
-                  className="block max-w-[200px] truncate text-left font-display text-base font-semibold tracking-tight text-[#141413] hover:text-[#C2410C] sm:max-w-md"
-                  title="Click to rename conversation"
-                >
-                  {activeConversation.title}
-                </button>
-              )}
-              {turns.length > 0 && (
-                <div className="hidden items-center gap-1.5 text-xs text-[#8C8C85] tabular-nums sm:flex">
-                  <span>
-                    {turns.length} {turns.length === 1 ? 'turn' : 'turns'}
-                  </span>
-                  {displayedDuration > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono text-[11px]">
-                        {formatDuration(displayedDuration)}
-                      </span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span>{isPersisted ? 'Saved' : user ? 'Unsaved' : 'Local session'}</span>
-                </div>
-              )}
-            </div>
+            {turns.length > 0 && (
+              <div className="flex items-center gap-1.5 text-xs text-[#8C8C85] tabular-nums">
+                <span>
+                  {turns.length} {turns.length === 1 ? 'turn' : 'turns'}
+                </span>
+                {displayedDuration > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono text-[11px]">{formatDuration(displayedDuration)}</span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span>{isPersisted ? 'Saved' : user ? 'Unsaved' : 'Local'}</span>
+              </div>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -947,7 +1290,7 @@ export default function App() {
                 type="button"
                 onClick={() => void handleSaveGuestSession()}
                 disabled={isSavingGuestSession}
-                className="flex h-9 items-center gap-1.5 bg-[#141413] px-3 text-xs font-medium text-white transition-colors hover:bg-[#2E2E2B] disabled:opacity-60 whitespace-nowrap shrink-0"
+                className="flex h-8 items-center gap-1.5 rounded-lg bg-[#141413] px-3 text-xs font-medium text-white transition-colors hover:bg-[#2E2E2B] disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 <Save className="h-3.5 w-3.5 shrink-0" />
                 <span>{isSavingGuestSession ? 'Saving...' : 'Save to history'}</span>
@@ -959,7 +1302,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void handleCopyFullTranscript()}
-                  className="flex h-9 items-center gap-1.5 border border-[#E4E4DF] bg-white px-3 text-xs font-medium text-[#141413] transition-colors hover:border-[#141413] whitespace-nowrap shrink-0"
+                  className="flex h-8 items-center gap-1.5 rounded-lg border border-[#E4E4DF] bg-white px-2.5 text-xs font-medium text-[#141413] transition-colors hover:border-[#141413] whitespace-nowrap shrink-0"
                 >
                   {copiedTranscript ? (
                     <>
@@ -969,17 +1312,17 @@ export default function App() {
                   ) : (
                     <>
                       <Copy className="h-3.5 w-3.5 shrink-0" />
-                      <span className="hidden sm:inline">Copy</span>
+                      <span>Copy</span>
                     </>
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={handleExportTxt}
-                  className="flex h-9 items-center gap-1.5 border border-[#E4E4DF] bg-white px-3 text-xs font-medium text-[#141413] transition-colors hover:border-[#141413] whitespace-nowrap shrink-0"
+                  className="flex h-8 items-center gap-1.5 rounded-lg border border-[#E4E4DF] bg-white px-2.5 text-xs font-medium text-[#141413] transition-colors hover:border-[#141413] whitespace-nowrap shrink-0"
                 >
                   <Download className="h-3.5 w-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Export</span>
+                  <span>Export</span>
                 </button>
               </>
             )}
@@ -989,7 +1332,7 @@ export default function App() {
                 type="button"
                 onClick={() => void handleSignIn()}
                 disabled={isSigningIn}
-                className="hidden h-9 items-center border border-[#141413] bg-white px-3.5 text-xs font-medium text-[#141413] transition-colors hover:bg-[#141413] hover:text-white disabled:opacity-60 sm:flex whitespace-nowrap shrink-0"
+                className="flex h-8 items-center rounded-lg border border-[#141413] bg-white px-3 text-xs font-medium text-[#141413] transition-colors hover:bg-[#141413] hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {isSigningIn ? 'Signing in...' : 'Sign in'}
               </button>
@@ -997,7 +1340,7 @@ export default function App() {
           </div>
         </header>
 
-        {/* Language, mode, voice & glossary toolbar */}
+        {/* Top Mode Menu Bar + Centered Language Bar */}
         <TranslatorToolbar
           mode={mode}
           onChangeMode={handleChangeMode}
@@ -1013,146 +1356,168 @@ export default function App() {
           onChangeVoice={handleChangeVoice}
           onToggleEcho={handleToggleEcho}
           onChangeGlossary={handleChangeGlossary}
+          onOpenHistory={() => setIsMobileSidebarOpen(true)}
         />
 
         {/* Inline error / notice banner */}
-        {(live.errorMessage || notice) && (
-          <div
-            role={live.errorMessage || notice?.kind === 'error' ? 'alert' : 'status'}
-            className={`flex shrink-0 items-center justify-between gap-3 border-b px-4 py-2.5 text-sm sm:px-6 ${
-              live.errorMessage || notice?.kind === 'error'
-                ? 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
-                : 'border-[#E4E4DF] bg-[#F2F2EF] text-[#141413]'
-            }`}
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <AlertCircle className="h-4 w-4 shrink-0" />
-              <span className="truncate">{live.errorMessage || notice?.message}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (live.errorMessage) live.clearError();
-                if (notice) setNotice(null);
-              }}
-              aria-label="Dismiss message"
-              className="flex h-7 w-7 shrink-0 items-center justify-center hover:opacity-75"
+        {bannerMessage && (
+          <div className="mx-auto w-full max-w-6xl shrink-0 px-3 pb-1.5 sm:px-5">
+            <div
+              role={activeError ? 'alert' : 'status'}
+              className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs sm:text-sm ${
+                activeError
+                  ? 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
+                  : 'border-[#E4E4DF] bg-[#F2F2EF] text-[#141413]'
+              }`}
             >
-              <X className="h-4 w-4" />
-            </button>
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span className="truncate">{bannerMessage}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (live.errorMessage) live.clearError();
+                  if (dictation.errorMessage) dictation.clearError();
+                  if (notice) setNotice(null);
+                }}
+                aria-label="Dismiss message"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded hover:opacity-75"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Bilingual live & written transcript stream */}
-        <TranscriptStream
-          turns={turns}
-          liveInputText={live.liveInputText}
-          liveOutputText={live.liveOutputText}
-          pendingWriteText={pendingWriteText}
-          sourceLanguageCode={sourceLanguageCode}
-          targetLanguageCode={targetLanguageCode}
-          isLoadingTurns={isLoadingTurns}
-          isLive={live.isLive}
-          activeAudioKey={activeAudioKey}
-          loadingAudioKey={loadingAudioKey}
-          onSpeakText={handleSpeakText}
-          onStartLive={handleStartLive}
-          onSwitchToWrite={() => handleChangeMode('write')}
-          onSelectQuickPair={handleSelectQuickPair}
-        />
+        {/* Active Workspace View */}
+        {mode === 'live' ? (
+          <>
+            <TranscriptStream
+              turns={turns}
+              liveInputText={live.liveInputText}
+              liveOutputText={live.liveOutputText}
+              pendingWriteText=""
+              sourceLanguageCode={sourceLanguageCode}
+              targetLanguageCode={targetLanguageCode}
+              isLoadingTurns={isLoadingTurns}
+              isLive={live.isLive}
+              activeAudioKey={activeAudioKey}
+              loadingAudioKey={loadingAudioKey}
+              onSpeakText={handleSpeakText}
+              onStartLive={handleStartLive}
+              onSwitchToWrite={() => handleChangeMode('write')}
+              onSelectQuickPair={handleSelectQuickPair}
+            />
 
-        {mode === 'write' ? (
-          <WriteComposer
-            sourceLanguageCode={sourceLanguageCode}
-            targetLanguageCode={targetLanguageCode}
-            isTranslating={isTranslatingText}
-            onTranslate={handleTranslateText}
-          />
-        ) : (
-          /* Live audio control dock */
-          <footer className="shrink-0 border-t border-[#E4E4DF] bg-white px-4 py-3 sm:px-6">
-            <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
-              {/* Left: Status & elapsed time */}
-              <div className="flex min-w-0 items-center gap-3">
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-[#141413] whitespace-nowrap">
-                    {statusLabel}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-xs text-[#666661] tabular-nums">
-                    <span className="font-mono">
-                      {formatDuration(live.elapsedSeconds)}
-                    </span>
-                    <span className="hidden sm:inline" aria-hidden="true">·</span>
-                    <span className="hidden truncate sm:inline">
-                      {voiceName === 'mirror' ? 'Mirroring voice' : voiceName}
-                    </span>
+            <footer className="shrink-0 border-t border-[#E4E4DF] bg-white px-4 py-3 sm:px-6">
+              <div className="mx-auto flex max-w-6xl items-center justify-between gap-4">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-[#141413] whitespace-nowrap">
+                      {statusLabel}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-xs text-[#666661] tabular-nums">
+                      <span className="font-mono">{formatDuration(live.elapsedSeconds)}</span>
+                      <span className="hidden sm:inline" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="hidden truncate sm:inline">
+                        {voiceName === 'mirror' ? 'Mirroring voice' : voiceName}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {/* Center: Real-time amplitude visualizer */}
-              <div className="hidden sm:flex">
-                <WaveformBar
-                  isActive={live.isLive}
-                  isMuted={live.isMuted}
-                  isSpeakingOutput={live.isSpeakingOutput}
-                  getInputAnalyser={live.getInputAnalyser}
-                  getOutputAnalyser={live.getOutputAnalyser}
-                />
-              </div>
+                <div className="hidden sm:flex">
+                  <WaveformBar
+                    isActive={live.isLive}
+                    isMuted={live.isMuted}
+                    isSpeakingOutput={live.isSpeakingOutput}
+                    getInputAnalyser={live.getInputAnalyser}
+                    getOutputAnalyser={live.getOutputAnalyser}
+                  />
+                </div>
 
-              {/* Right: Mute + Start/Stop controls */}
-              <div className="flex shrink-0 items-center gap-2">
-                {live.isLive && (
+                <div className="flex shrink-0 items-center gap-2">
+                  {live.isLive && (
+                    <button
+                      type="button"
+                      onClick={live.toggleMute}
+                      aria-pressed={live.isMuted}
+                      aria-label={live.isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                      className={`flex h-10 items-center gap-2 rounded-lg border px-3 text-sm font-medium transition-colors whitespace-nowrap shrink-0 sm:h-11 sm:px-3.5 ${
+                        live.isMuted
+                          ? 'border-[#141413] bg-[#F2F2EF] text-[#141413]'
+                          : 'border-[#E4E4DF] bg-white text-[#141413] hover:border-[#141413]'
+                      }`}
+                    >
+                      {live.isMuted ? (
+                        <>
+                          <MicOff className="h-4 w-4 shrink-0" />
+                          <span className="hidden sm:inline">Unmute</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="h-4 w-4 shrink-0" />
+                          <span className="hidden sm:inline">Mute</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={live.toggleMute}
-                    aria-pressed={live.isMuted}
-                    aria-label={live.isMuted ? 'Unmute microphone' : 'Mute microphone'}
-                    className={`flex h-11 items-center gap-2 border px-3.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      live.isMuted
-                        ? 'border-[#141413] bg-[#F2F2EF] text-[#141413]'
-                        : 'border-[#E4E4DF] bg-white text-[#141413] hover:border-[#141413]'
+                    onClick={live.isLive ? live.stop : handleStartLive}
+                    className={`flex h-10 items-center gap-2 rounded-lg px-4 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0 sm:h-11 sm:px-5 ${
+                      live.isLive
+                        ? 'bg-[#C2410C] hover:bg-[#9A3412]'
+                        : 'bg-[#141413] hover:bg-[#2E2E2B]'
                     }`}
                   >
-                    {live.isMuted ? (
+                    {live.isLive ? (
                       <>
-                        <MicOff className="h-4 w-4 shrink-0" />
-                        <span className="hidden sm:inline">Unmute</span>
+                        <Square className="h-3.5 w-3.5 shrink-0 fill-current" />
+                        <span>Stop</span>
                       </>
                     ) : (
                       <>
                         <Mic className="h-4 w-4 shrink-0" />
-                        <span className="hidden sm:inline">Mute</span>
+                        <span>Start live</span>
                       </>
                     )}
                   </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={live.isLive ? live.stop : handleStartLive}
-                  className={`flex h-11 items-center gap-2 px-5 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0 ${
-                    live.isLive
-                      ? 'bg-[#C2410C] hover:bg-[#9A3412]'
-                      : 'bg-[#141413] hover:bg-[#2E2E2B]'
-                  }`}
-                >
-                  {live.isLive ? (
-                    <>
-                      <Square className="h-3.5 w-3.5 shrink-0 fill-current" />
-                      <span>Stop</span>
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="h-4 w-4 shrink-0" />
-                      <span>Start live</span>
-                    </>
-                  )}
-                </button>
+                </div>
               </div>
-            </div>
-          </footer>
+            </footer>
+          </>
+        ) : (
+          <DualPanelTranslator
+            mode={mode}
+            sourceText={panelSourceText}
+            translatedText={panelTranslatedText}
+            sourceLanguageCode={sourceLanguageCode}
+            detectedLanguageCode={panelDetectedLang}
+            targetLanguageCode={targetLanguageCode}
+            isTranslating={isTranslatingText}
+            canUndo={undoState.index > 0}
+            canRedo={undoState.index < undoState.items.length - 1}
+            isSavedCurrent={isSavedCurrentPanel}
+            isSavingCurrent={isSavingPanel}
+            isRecording={dictation.isRecording}
+            isTranscribing={dictation.isTranscribing}
+            recordingSeconds={dictation.recordingSeconds}
+            activeAudioKey={activeAudioKey}
+            loadingAudioKey={loadingAudioKey}
+            onChangeSourceText={handleChangePanelSource}
+            onClear={handleClearPanel}
+            onUndo={handleUndoPanel}
+            onRedo={handleRedoPanel}
+            onSubmitNow={() => void runPanelTranslation(panelSourceText, { autoSave: true })}
+            onSaveTurn={() => void handleSaveCurrentPanel()}
+            onToggleVoiceRecord={() => void handleToggleVoiceRecord()}
+            onSpeakText={handleSpeakText}
+          />
         )}
       </main>
     </div>

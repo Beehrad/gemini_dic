@@ -260,6 +260,75 @@ async function startServer() {
     }
   });
 
+  const ALLOWED_AUDIO_MIME_TYPES = new Set([
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg',
+    'audio/wav',
+    'audio/x-wav',
+    'audio/mp3',
+    'audio/mpeg',
+    'audio/aac',
+    'audio/m4a',
+    'audio/x-m4a',
+    'audio/flac',
+  ]);
+
+  app.post('/api/transcribe', express.json({ limit: '12mb' }), async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'Gemini API key is not configured on the server. Check Settings > Secrets.',
+        });
+        return;
+      }
+
+      const rawAudio = typeof req.body?.audio === 'string' ? req.body.audio.trim() : '';
+      if (!rawAudio) {
+        res.status(400).json({ error: 'No audio recording was provided.' });
+        return;
+      }
+      if (rawAudio.length > 10_000_000) {
+        res.status(413).json({ error: 'Recording is too long. Please keep clips under 60 seconds.' });
+        return;
+      }
+
+      const rawMime =
+        typeof req.body?.mimeType === 'string' ? req.body.mimeType.split(';')[0].trim().toLowerCase() : 'audio/webm';
+      const normalizedMime = rawMime === 'audio/m4a' || rawMime === 'audio/x-m4a' ? 'audio/mp4' : rawMime;
+      const mimeType = ALLOWED_AUDIO_MIME_TYPES.has(normalizedMime) ? normalizedMime : 'audio/webm';
+
+      const rawLang =
+        typeof req.body?.languageCode === 'string' ? req.body.languageCode.trim() : '';
+      const validLang = rawLang && rawLang !== 'auto' && LANG_CODE_REGEX.test(rawLang) ? rawLang : '';
+
+      const instruction = validLang
+        ? `Transcribe this spoken audio verbatim. Expected language code: ${validLang}. Return only the transcribed words with natural punctuation and no extra commentary.`
+        : 'Transcribe this spoken audio verbatim in the language spoken. Return only the transcribed words with natural punctuation and no extra commentary.';
+
+      const interaction = await audioAi.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
+          {
+            type: 'audio',
+            data: rawAudio,
+            mime_type: mimeType,
+          },
+          {
+            type: 'text',
+            text: instruction,
+          },
+        ],
+        store: false,
+      });
+
+      const text = interaction.output_text?.trim() || '';
+      res.json({ text });
+    } catch (err) {
+      res.status(500).json({ error: formatErrorMessage(err) });
+    }
+  });
+
   app.get('/api/voices', async (_req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
@@ -316,12 +385,17 @@ async function startServer() {
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
+  const transcribeWss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
     if (url.pathname === '/ws/live-translate') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
+      });
+    } else if (url.pathname === '/ws/transcribe') {
+      transcribeWss.handleUpgrade(request, socket, head, (ws) => {
+        transcribeWss.emit('connection', ws, request);
       });
     }
   });
@@ -528,6 +602,172 @@ async function startServer() {
     clientWs.on('error', () => {
       isClosing = true;
       closeGeminiSession();
+    });
+  });
+
+  transcribeWss.on('connection', (clientWs) => {
+    let activeSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let sessionPromise: Promise<Awaited<ReturnType<typeof liveAi.live.connect>>> | null = null;
+    let isClosing = false;
+    let connectionGeneration = 0;
+
+    const closeTranscribeSession = () => {
+      connectionGeneration += 1;
+      const sessionToClose = activeSession;
+      activeSession = null;
+      sessionPromise = null;
+      if (sessionToClose) {
+        try {
+          sessionToClose.close();
+        } catch {
+          // Session may already be closed.
+        }
+      }
+    };
+
+    clientWs.on('message', async (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        sendJson(clientWs, { type: 'error', message: 'Invalid JSON payload.' });
+        return;
+      }
+
+      const type = msg.type;
+
+      if (type === 'start') {
+        if (!process.env.GEMINI_API_KEY) {
+          sendJson(clientWs, {
+            type: 'error',
+            message: 'Gemini API key is not configured on the server. Check Settings > Secrets.',
+          });
+          return;
+        }
+
+        const rawLang = typeof msg.languageCode === 'string' ? msg.languageCode.trim() : '';
+        const languageCodes =
+          rawLang && rawLang !== 'auto' && LANG_CODE_REGEX.test(rawLang) ? [rawLang] : [];
+
+        closeTranscribeSession();
+        const myGeneration = connectionGeneration;
+
+        sendJson(clientWs, { type: 'connecting' });
+
+        try {
+          const connecting = liveAi.live.connect({
+            model: 'gemini-3.5-transcribe-live',
+            config: {
+              responseModalities: [Modality.TEXT],
+              inputAudioTranscription: {
+                languageCodes,
+              },
+            },
+            callbacks: {
+              onopen: () => {
+                if (myGeneration !== connectionGeneration || isClosing) return;
+                sendJson(clientWs, { type: 'ready' });
+              },
+              onmessage: (message: LiveServerMessage) => {
+                if (myGeneration !== connectionGeneration || isClosing) return;
+                const content = message.serverContent;
+                if (content?.interimInputTranscription?.text) {
+                  sendJson(clientWs, {
+                    type: 'interimTranscript',
+                    text: content.interimInputTranscription.text,
+                  });
+                }
+                if (content?.inputTranscription?.text) {
+                  sendJson(clientWs, {
+                    type: 'transcript',
+                    text: content.inputTranscription.text,
+                  });
+                }
+              },
+              onerror: (err: ErrorEvent) => {
+                if (myGeneration !== connectionGeneration || isClosing) return;
+                sendJson(clientWs, {
+                  type: 'error',
+                  message: err?.message || 'Live transcription stream error.',
+                });
+              },
+              onclose: (event: CloseEvent) => {
+                if (myGeneration !== connectionGeneration || isClosing) return;
+                activeSession = null;
+                sessionPromise = null;
+                sendJson(clientWs, {
+                  type: 'closed',
+                  code: event?.code,
+                  reason: event?.reason || '',
+                });
+              },
+            },
+          });
+
+          sessionPromise = connecting;
+          const resolvedSession = await connecting;
+          if (myGeneration !== connectionGeneration || isClosing) {
+            try {
+              resolvedSession.close();
+            } catch {
+              // Ignore close errors for superseded session.
+            }
+            return;
+          }
+          activeSession = resolvedSession;
+        } catch (err) {
+          if (myGeneration !== connectionGeneration || isClosing) return;
+          activeSession = null;
+          sessionPromise = null;
+          sendJson(clientWs, {
+            type: 'error',
+            message: formatErrorMessage(err),
+          });
+        }
+        return;
+      }
+
+      if (type === 'audio') {
+        if (typeof msg.data !== 'string' || !msg.data) return;
+        const audioData = msg.data;
+        if (activeSession) {
+          try {
+            activeSession.sendRealtimeInput({
+              audio: { data: audioData, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } catch (err) {
+            sendJson(clientWs, { type: 'error', message: formatErrorMessage(err) });
+          }
+        } else if (sessionPromise) {
+          const myGeneration = connectionGeneration;
+          sessionPromise
+            .then((sess) => {
+              if (myGeneration !== connectionGeneration || isClosing) return;
+              sess.sendRealtimeInput({
+                audio: { data: audioData, mimeType: 'audio/pcm;rate=16000' },
+              });
+            })
+            .catch(() => {
+              // Error already reported in start handler.
+            });
+        }
+        return;
+      }
+
+      if (type === 'stop') {
+        closeTranscribeSession();
+        sendJson(clientWs, { type: 'closed', code: 1000, reason: 'Stopped by user' });
+      }
+    });
+
+    clientWs.on('close', () => {
+      isClosing = true;
+      closeTranscribeSession();
+    });
+
+    clientWs.on('error', () => {
+      isClosing = true;
+      closeTranscribeSession();
     });
   });
 

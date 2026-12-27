@@ -68,7 +68,7 @@ export function TranscriptStream({
 
   if (isLoadingTurns) {
     return (
-      <div className="flex-1 overflow-y-auto px-4 py-8 sm:px-8">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 sm:py-8">
         <div className="mx-auto max-w-5xl space-y-6">
           {[0, 1, 2].map((i) => (
             <div
@@ -86,7 +86,7 @@ export function TranscriptStream({
 
   if (turns.length === 0 && !hasStreaming) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-12">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-6 sm:px-6 sm:py-12">
         <div className="w-full max-w-2xl">
           {/* Minimalist acoustic bars illustration */}
           <svg
@@ -108,45 +108,45 @@ export function TranscriptStream({
           </svg>
 
           <h1
-            className="font-display text-3xl font-semibold tracking-tight text-[#141413] sm:text-4xl"
+            className="font-display text-2xl font-semibold tracking-tight text-[#141413] sm:text-4xl"
             style={{ textWrap: 'balance' }}
           >
             {isLive
               ? 'Listening for speech...'
-              : 'Live speech and writing translation, saved together.'}
+              : 'Real-time voice translation, saved together.'}
           </h1>
 
-          <p className="mt-4 max-w-xl text-base leading-relaxed text-[#666661]">
+          <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#666661] sm:mt-4 sm:text-base">
             {isLive
               ? `Speak naturally in any language. Live transcripts and translated audio into ${getLanguageName(targetLanguageCode)} will appear here.`
-              : `Speak naturally for instant translated audio, or type text to translate into ${getLanguageName(targetLanguageCode)} with side-by-side transcripts saved to your history.`}
+              : `Speak naturally for instant translated audio into ${getLanguageName(targetLanguageCode)} with side-by-side transcripts saved to your history.`}
           </p>
 
           {!isLive && (
-            <div className="mt-8 flex flex-wrap items-center gap-3">
+            <div className="mt-6 flex flex-wrap items-center gap-3 sm:mt-8">
               <button
                 type="button"
                 onClick={onStartLive}
-                className="flex h-11 items-center gap-2 bg-[#141413] px-5 text-sm font-medium text-white transition-colors hover:bg-[#2E2E2B] whitespace-nowrap shrink-0"
+                className="flex h-11 items-center gap-2 rounded-lg bg-[#141413] px-5 text-sm font-medium text-white transition-colors hover:bg-[#2E2E2B] whitespace-nowrap shrink-0"
               >
                 <Mic className="h-4 w-4 shrink-0" />
-                <span>Start translating</span>
+                <span>Start live translate</span>
               </button>
               <button
                 type="button"
                 onClick={onSwitchToWrite}
-                className="flex h-11 items-center gap-2 border border-[#141413] bg-white px-5 text-sm font-medium text-[#141413] transition-colors hover:bg-[#F2F2EF] whitespace-nowrap shrink-0"
+                className="flex h-11 items-center gap-2 rounded-lg border border-[#141413] bg-white px-5 text-sm font-medium text-[#141413] transition-colors hover:bg-[#F2F2EF] whitespace-nowrap shrink-0"
               >
                 <Keyboard className="h-4 w-4 shrink-0" />
-                <span>Type to translate</span>
+                <span>Write text</span>
               </button>
             </div>
           )}
 
           {!isLive && (
-            <div className="mt-10 border-t border-[#E4E4DF] pt-6">
+            <div className="mt-7 border-t border-[#E4E4DF] pt-5 sm:mt-10 sm:pt-6">
               <div className="text-xs font-medium text-[#8C8C85]">Quick language pairs</div>
-              <div className="mt-3 flex flex-wrap gap-2">
+              <div className="mt-2.5 flex flex-wrap gap-2 sm:mt-3">
                 {QUICK_PAIRS.map((pair) => {
                   const selected =
                     sourceLanguageCode === pair.source && targetLanguageCode === pair.target;
@@ -155,7 +155,7 @@ export function TranscriptStream({
                       key={pair.label}
                       type="button"
                       onClick={() => onSelectQuickPair(pair.source, pair.target)}
-                      className={`h-9 border px-3.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      className={`h-9 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 sm:px-3.5 sm:text-sm ${
                         selected
                           ? 'border-[#141413] bg-[#141413] text-white'
                           : 'border-[#E4E4DF] bg-white text-[#141413] hover:border-[#141413]'
@@ -174,8 +174,8 @@ export function TranscriptStream({
   }
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8">
-      <div className="mx-auto max-w-5xl">
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-6 lg:px-8">
+      <div className="mx-auto max-w-6xl">
         {/* Column headers */}
         <div className="hidden grid-cols-2 gap-8 border-b border-[#E4E4DF] pb-3 text-xs font-medium text-[#8C8C85] md:grid">
           <span className={isRtlLanguage(sourceLanguageCode) ? 'text-right' : 'text-left'}>
